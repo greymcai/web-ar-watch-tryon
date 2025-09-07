@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Web AR Watch Try-On — Ready to Host</title>
+  <style>
+    html, body { margin:0; padding:0; height:100%; background:#0b0f14; color:#eee; font-family:ui-sans-serif,system-ui,Segoe UI,Roboto,Helvetica,Arial; }
+    .app { position:fixed; inset:0; display:grid; grid-template-rows:auto 1fr auto; }
+    header { padding:12px 16px; display:flex; align-items:center; gap:12px; background:linear-gradient(180deg,#0f1720,#0b0f14); border-bottom:1px solid #1f2a37; }
+    header h1 { font-size:16px; margin:0; font-weight:600; letter-spacing:.3px; }
+    header .badge { font-size:12px; padding:2px 8px; border-radius:999px; background:#1f2937; border:1px solid #2b394a; }
+    .stage { position:relative; overflow:hidden; }
+    #video { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; transform:scaleX(-1); }
+    #three-canvas { position:absolute; inset:0; display:block; pointer-events:none; transform:scaleX(-1); }
+    .hud { position:absolute; left:50%; bottom:16px; transform:translateX(-50%); display:flex; gap:10px; background:rgba(10,14,20,.6); border:1px solid #2b394a; backdrop-filter:blur(8px); padding:10px 12px; border-radius:12px; align-items:center; flex-wrap:wrap; justify-content:center; }
+    .hud button, .hud label, .hud select { color:#e5e7eb; background:#111827; border:1px solid #374151; padding:8px 10px; border-radius:10px; cursor:pointer; font-size:13px; }
+    .hud input[type="checkbox"] { vertical-align:middle; }
+    .hint { position:absolute; top:72px; left:50%; transform:translateX(-50%); background:rgba(20,26,34,.85); border:1px dashed #334155; color:#cbd5e1; padding:10px 12px; border-radius:10px; font-size:13px; max-width:92vw; text-align:center; }
+    footer { padding:10px 14px; font-size:12px; color:#94a3b8; display:flex; justify-content:space-between; align-items:center; border-top:1px solid #1f2a37; background:linear-gradient(0deg,#0f1720,#0b0f14); }
+    a { color:#8ab4ff; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <h1>Web AR Watch Try‑On</h1>
+      <span class="badge">Open‑source · Markerless</span>
+      <div style="margin-left:auto; display:flex; gap:10px; align-items:center;">
+        <model-viewer id="mv" style="width:0;height:0;opacity:0;pointer-events:none;" ar ar-modes="scene-viewer quick-look webxr" camera-controls disable-zoom
+          src="./assets/watch/scene.gltf" alt="Watch Model"></model-viewer>
+        <button id="btn-ar">iOS/Android AR</button>
+        <a id="btn-help" href="#" title="Docs">Docs</a>
+      </div>
+    </header>
+
+    <div class="stage">
+      <video id="video" playsinline></video>
+      <canvas id="three-canvas"></canvas>
+      <div class="hint" id="hint">Raise your wrist so the camera sees your hand. Rotate your forearm to align the watch. (Tip: good lighting helps.)</div>
+      <div class="hud">
+        <label style="display:flex; gap:6px; align-items:center;">
+          <input type="checkbox" id="mirrorToggle" checked>
+          Mirror
+        </label>
+        <label style="display:flex; gap:6px; align-items:center;">
+          Auto‑scale<input type="checkbox" id="autoscaleToggle" checked>
+        </label>
+        <label style="display:flex; gap:6px; align-items:center;">
+          Case size
+          <select id="caseSize">
+            <option value="0.040">40 mm</option>
+            <option value="0.044" selected>44 mm</option>
+            <option value="0.046">46 mm</option>
+          </select>
+        </label>
+        <button id="screenshotBtn">Screenshot</button>
+        <button id="resetBtn">Reset Pose</button>
+      </div>
+    </div>
+
+    <footer>
+      <span>Model wired: <code>assets/watch/scene.gltf</code> (+ <code>scene.bin</code> & textures)</span>
+      <span>MIT Licensed · Plug‑and‑play</span>
+    </footer>
+  </div>
+
+  <script type="module">
+    import * as THREE from "https://unpkg.com/three@0.161.0/build/three.module.js";
+    import { GLTFLoader } from "https://unpkg.com/three@0.161.0/examples/jsm/loaders/GLTFLoader.js";
+
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('three-canvas');
+    const btnAr = document.getElementById('btn-ar');
+    const mirrorToggle = document.getElementById('mirrorToggle');
+    const autoscaleToggle = document.getElementById('autoscaleToggle');
+    const caseSizeEl = document.getElementById('caseSize');
+    const screenshotBtn = document.getElementById('screenshotBtn');
+    const resetBtn = document.getElementById('resetBtn');
+    const hint = document.getElementById('hint');
+
+    const renderer = new THREE.WebGLRenderer({ canvas, alpha:true, antialias:true });
+    const scene = new THREE.Scene();
+    const camera3 = new THREE.PerspectiveCamera(60, 1, 0.01, 100);
+    camera3.position.set(0,0,1.2);
+
+    const env = new THREE.AmbientLight(0xffffff, 0.6); scene.add(env);
+    const dir1 = new THREE.DirectionalLight(0xffffff, 0.9); dir1.position.set(2,3,5); scene.add(dir1);
+    const dir2 = new THREE.DirectionalLight(0x88aaff, 0.2); dir2.position.set(-3,-1,2); scene.add(dir2);
+
+    const watchRoot = new THREE.Group();
+    scene.add(watchRoot);
+
+    let watchModel = null;
+    let targetCaseWidth = parseFloat(caseSizeEl.value);
+
+    const gltfLoader = new GLTFLoader();
+    function loadGLTF() {
+      // Load the shipped GLTF (with external bin/textures)
+      gltfLoader.load("./assets/watch/scene.gltf", (g)=>{
+        watchModel = g.scene;
+        // Normalize scale roughly to case width if model bounds allow
+        const box = new THREE.Box3().setFromObject(watchModel);
+        const size = new THREE.Vector3(); box.getSize(size);
+        if (size.x > 0) {
+          const scale = (targetCaseWidth) / size.x;
+          watchModel.scale.setScalar(scale);
+        }
+        watchModel.rotation.set(0, Math.PI, 0);
+        watchRoot.add(watchModel);
+      }, undefined, (e)=>{ console.error("GLTF load error", e); alert("Could not load model. Ensure textures & scene.bin paths are intact."); });
+    }
+    loadGLTF();
+
+    function resize(){
+      const w = canvas.clientWidth = canvas.parentElement.clientWidth;
+      const h = canvas.clientHeight = canvas.parentElement.clientHeight;
+      renderer.setSize(w,h,false);
+      camera3.aspect = w/h; camera3.updateProjectionMatrix();
+    }
+    window.addEventListener('resize', resize);
+
+    async function startVideo(){
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode:'environment' } });
+      video.srcObject = stream; await video.play();
+      resize();
+      requestAnimationFrame(loop);
+    }
+
+    let handLandmarker = null;
+    let lastVideoTime = -1;
+
+    async function setupHands(){
+      const vision = await window.FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+      handLandmarker = await window.HandLandmarker.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm/hand_landmarker.task" },
+        numHands: 1, runningMode: 'VIDEO'
+      });
+    }
+
+    function lerp(a,b,t){ return a+(b-a)*t; }
+    let smooth = { x:0, y:0, z:0, yaw:0, scale:1 };
+
+    function updateWatchFromLandmarks(landmarks, vw, vh){
+      const I = landmarks[5], P = landmarks[17];
+      const cx = (I.x + P.x) * 0.5; const cy = (I.y + P.y) * 0.5;
+      const px = cx * vw; const py = cy * vh;
+      const dx = (P.x - I.x); const dy = (P.y - I.y);
+      const yaw = Math.atan2(dy, dx);
+      const handWidthPx = Math.hypot(dx*vw, dy*vh);
+      const scaleMeters = THREE.MathUtils.clamp(handWidthPx / 1200, 0.03, 0.09);
+
+      smooth.x = lerp(smooth.x, (px/vw - 0.5) * 0.6, 0.25);
+      smooth.y = lerp(smooth.y, -(py/vh - 0.5) * 0.6, 0.25);
+      smooth.z = lerp(smooth.z, -0.05, 0.15);
+      smooth.yaw = lerp(smooth.yaw, yaw, 0.25);
+      smooth.scale = lerp(smooth.scale, autoscaleToggle.checked ? scaleMeters : smooth.scale, 0.25);
+
+      watchRoot.position.set(smooth.x, smooth.y, smooth.z);
+      watchRoot.rotation.set(0, -smooth.yaw + Math.PI*0.5, 0);
+      if (watchModel) {
+        // Scale proportionally to desired case width
+        const box = new THREE.Box3().setFromObject(watchModel);
+        const size = new THREE.Vector3(); box.getSize(size);
+        if (size.x > 0) {
+          const baseScale = (targetCaseWidth) / size.x;
+          const dynScale = (smooth.scale / (targetCaseWidth));
+          watchModel.scale.setScalar(baseScale * (dynScale > 0 ? dynScale : 1));
+        }
+      }
+    }
+
+    function loop(t){
+      if (handLandmarker && video.readyState >= 2){
+        const vw = video.videoWidth; const vh = video.videoHeight;
+        if (video.currentTime !== lastVideoTime){
+          lastVideoTime = video.currentTime;
+          const res = handLandmarker.detectForVideo(video, performance.now());
+          if (res.landmarks && res.landmarks.length){
+            updateWatchFromLandmarks(res.landmarks[0], vw, vh);
+            hint.style.display = 'none';
+          } else { hint.style.display = ''; }
+        }
+      }
+      renderer.render(scene, camera3);
+      requestAnimationFrame(loop);
+    }
+
+    btnAr.addEventListener('click', ()=>{ document.getElementById('mv').activateAR(); });
+    caseSizeEl.addEventListener('change', ()=>{ targetCaseWidth = parseFloat(caseSizeEl.value); });
+
+    mirrorToggle.addEventListener('change', ()=>{
+      const s = mirrorToggle.checked ? -1 : 1; video.style.transform = `scaleX(${s})`; canvas.style.transform = `scaleX(${s})`;
+    });
+    resetBtn.addEventListener('click', ()=>{ smooth = { x:0, y:0, z:0, yaw:0, scale:1 }; });
+
+    (async ()=>{ try { await setupHands(); await startVideo(); } catch(err){ alert('Camera or Hand model failed to start. Check permissions and HTTPS hosting.'); console.error(err); } })();
+  </script>
+
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.js"></script>
+  <script>
+    window.FilesetResolver = window.FilesetResolver || vision.FilesetResolver;
+    window.HandLandmarker  = window.HandLandmarker  || vision.HandLandmarker;
+  </script>
+
+  <script type="module" src="https://unpkg.com/@google/model-viewer@3.5.0/dist/model-viewer.min.js"></script>
+
+  <script>
+    document.getElementById('btn-help').addEventListener('click', (e)=>{
+      e.preventDefault();
+      alert(`How to use:\n\n- Host the folder over HTTPS.\n- Open index.html on your phone, allow camera.\n- The model is wired: assets/watch/scene.gltf.\n- Textures/scene.bin must stay in the same relative paths.\n- Use AR button for native AR viewers.`);
+    });
+  </script>
+</body>
+</html>
